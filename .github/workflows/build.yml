@@ -15,7 +15,6 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - uses: android-actions/setup-android@v3
       - name: Build debug APK
         run: gradle --no-daemon assembleDebug
       - name: Upload APK
