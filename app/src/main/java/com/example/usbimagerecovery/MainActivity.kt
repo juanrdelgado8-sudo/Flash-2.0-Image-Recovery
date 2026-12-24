@@ -185,9 +185,9 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     status.text = "Video scan complete: ${found.size} video file(s) found."
                     details.text = (if (found.isEmpty()) "No accessible video files were found. Deleted files and unallocated disk space are not scanned." else
-                        found.take(30).joinToString("\\n") { "• ${it.name ?: "Video"}" } +
-                        if (found.size > 30) "\\n…and ${found.size - 30} more." else "") +
-                        "\\nFolders checked: $foldersRead. Folder errors: $errors."
+                        found.take(30).joinToString("\n") { "• ${it.name ?: "Video"}" } +
+                        if (found.size > 30) "\n…and ${found.size - 30} more." else "") +
+                        "\nFolders checked: $foldersRead. Folder errors: $errors."
                     scanning = false
                 }
             } catch (e: Exception) {
@@ -276,7 +276,7 @@ class MainActivity : ComponentActivity() {
                 pauseButton.isEnabled = false
                 pauseButton.text = "Pause restoration"
                 status.text = "Video copy finished: $saved saved; $failed failed."
-                details.text = "Destination: Pictures/recovered/videos\\nOriginal USB videos are left in place."
+                details.text = "Destination: Pictures/recovered/videos\nOriginal USB videos are left in place."
             }
         }.apply { start() }
     }
