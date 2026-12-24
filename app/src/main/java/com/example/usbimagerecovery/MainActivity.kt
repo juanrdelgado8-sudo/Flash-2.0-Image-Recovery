@@ -22,6 +22,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var details: TextView
     private var usbRoot: DocumentFile? = null
     private var imageFiles: List<DocumentFile> = emptyList()
+    private var videoFiles: List<DocumentFile> = emptyList()
     @Volatile private var paused = false
     @Volatile private var restoring = false
     private val pauseLock = java.lang.Object()
@@ -60,13 +61,15 @@ class MainActivity : ComponentActivity() {
         addButton(layout, "1. Select USB flash drive") { chooseUsb.launch(null) }
         addButton(layout, "2. Scan for images (including accessible hidden folders)") { scan() }
         addButton(layout, "3. Copy found images to Pictures/restored") { copyImages() }
+        addButton(layout, "4. Scan USB for videos") { scanVideos() }
+        addButton(layout, "5. Copy found videos to Pictures/recovered/videos") { copyVideos() }
         pauseButton = Button(this).apply {
             text = "Pause restoration"
             isEnabled = false
             setOnClickListener { togglePause() }
         }
         layout.addView(pauseButton)
-        addButton(layout, "4. Attempt repair of damaged images") { repairImages() }
+        addButton(layout, "6. Attempt repair of damaged images") { repairImages() }
         addButton(layout, "Deleted-file recovery information") {
             details.text = "This Android app can find files still present on the USB, including files in folders marked hidden when Android exposes them. It cannot safely read unallocated USB sectors through the standard Android file picker, so it cannot promise recovery of files already deleted from the file system. Stop using the USB and use a dedicated computer-based raw-disk recovery tool for that case. Do not format the drive."
         }
@@ -136,6 +139,146 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }.start()
+    }
+
+    private fun scanVideos() {
+        val root = usbRoot
+        if (root == null) {
+            status.text = "Select the USB drive first."
+            return
+        }
+        if (scanning) {
+            status.text = "A scan is already running. Please wait."
+            return
+        }
+        scanning = true
+        videoFiles = emptyList()
+        status.text = "Scanning USB drive for videos… Please wait."
+        details.text = "Looking for accessible video files. Large drives may take a while."
+        Thread {
+            val found = mutableListOf<DocumentFile>()
+            var foldersRead = 0
+            var errors = 0
+            fun walk(dir: DocumentFile, depth: Int) {
+                if (depth > 20) return
+                val children = try {
+                    dir.listFiles().also { foldersRead++ }
+                } catch (_: Exception) {
+                    errors++
+                    emptyArray()
+                }
+                for (file in children) {
+                    try {
+                        if (file.isDirectory) walk(file, depth + 1)
+                        else if (file.isFile && isVideo(file.name ?: "")) found.add(file)
+                    } catch (_: Exception) {
+                        errors++
+                    }
+                }
+            }
+            try {
+                if (!root.exists() || !root.isDirectory) {
+                    throw Exception("The selected USB folder is no longer accessible. Select the USB drive again.")
+                }
+                walk(root, 0)
+                videoFiles = found
+                runOnUiThread {
+                    status.text = "Video scan complete: ${found.size} video file(s) found."
+                    details.text = (if (found.isEmpty()) "No accessible video files were found. Deleted files and unallocated disk space are not scanned." else
+                        found.take(30).joinToString("\\n") { "• ${it.name ?: "Video"}" } +
+                        if (found.size > 30) "\\n…and ${found.size - 30} more." else "") +
+                        "\\nFolders checked: $foldersRead. Folder errors: $errors."
+                    scanning = false
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    status.text = "Video scan could not start."
+                    details.text = e.message ?: "USB access failed. Reconnect the drive and select its main folder again."
+                    scanning = false
+                }
+            }
+        }.start()
+    }
+
+    private fun isVideo(name: String): Boolean {
+        val n = name.lowercase(Locale.US)
+        return listOf(".mp4", ".m4v", ".mov", ".3gp", ".mkv", ".avi", ".webm", ".ts", ".mpeg", ".mpg").any { n.endsWith(it) }
+    }
+
+    private fun videoMimeFromName(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.US)) {
+        "m4v" -> "video/x-m4v"; "mov" -> "video/quicktime"; "3gp" -> "video/3gpp"
+        "mkv" -> "video/x-matroska"; "avi" -> "video/x-msvideo"; "webm" -> "video/webm"
+        "ts" -> "video/mp2t"; "mpeg", "mpg" -> "video/mpeg"; else -> "video/mp4"
+    }
+
+    private fun copyVideos() {
+        if (videoFiles.isEmpty()) {
+            status.text = "Scan the USB for videos first; no videos are queued."
+            return
+        }
+        if (restoring) {
+            status.text = "A restoration task is already running."
+            return
+        }
+        paused = false
+        restoring = true
+        pauseButton.isEnabled = true
+        pauseButton.text = "Pause restoration"
+        val files = videoFiles.toList()
+        restoreThread = Thread {
+            var saved = 0
+            var failed = 0
+            for ((index, file) in files.withIndex()) {
+                try {
+                    waitIfPaused()
+                    val name = safeName(file.name ?: "recovered_video.mp4")
+                    val mime = contentResolver.getType(file.uri) ?: videoMimeFromName(name)
+                    val values = ContentValues().apply {
+                        put(MediaStore.Video.Media.DISPLAY_NAME, uniqueName(name))
+                        put(MediaStore.Video.Media.MIME_TYPE, mime)
+                        put(MediaStore.Video.Media.RELATIVE_PATH, "Pictures/recovered/videos")
+                        put(MediaStore.Video.Media.IS_PENDING, 1)
+                    }
+                    val dest = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: throw Exception("Could not create destination")
+                    try {
+                        contentResolver.openInputStream(file.uri).use { input ->
+                            contentResolver.openOutputStream(dest).use { output ->
+                                if (input == null || output == null) throw Exception("Could not open video")
+                                val buffer = ByteArray(128 * 1024)
+                                while (true) {
+                                    waitIfPaused()
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    output.write(buffer, 0, count)
+                                }
+                                output.flush()
+                            }
+                        }
+                        contentResolver.update(dest, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+                        saved++
+                    } catch (e: Exception) {
+                        contentResolver.delete(dest, null, null)
+                        throw e
+                    }
+                } catch (_: InterruptedException) {
+                    failed++
+                    break
+                } catch (_: Exception) { failed++ }
+                val currentSaved = saved
+                val currentFailed = failed
+                runOnUiThread {
+                    status.text = if (paused) "Video copy paused" else "Copying videos ${index + 1}/${files.size} — $currentSaved saved, $currentFailed failed."
+                }
+            }
+            synchronized(pauseLock) { paused = false; restoring = false }
+            runOnUiThread {
+                pauseButton.isEnabled = false
+                pauseButton.text = "Pause restoration"
+                status.text = "Video copy finished: $saved saved; $failed failed."
+                details.text = "Destination: Pictures/recovered/videos\\nOriginal USB videos are left in place."
+            }
+        }.apply { start() }
     }
 
     private fun isImage(name: String): Boolean {
