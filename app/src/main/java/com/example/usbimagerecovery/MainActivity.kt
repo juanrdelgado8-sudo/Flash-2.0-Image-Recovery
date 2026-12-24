@@ -77,27 +77,65 @@ class MainActivity : ComponentActivity() {
         parent.addView(Button(this).apply { text = label; setOnClickListener { action() } })
     }
 
+    @Volatile private var scanning = false
+
     private fun scan() {
         val root = usbRoot
         if (root == null) {
             status.text = "Select the USB drive first."
             return
         }
-        val found = mutableListOf<DocumentFile>()
-        fun walk(dir: DocumentFile, depth: Int) {
-            if (depth > 20) return
-            val children = try { dir.listFiles() } catch (_: Exception) { emptyArray() }
-            for (f in children) {
-                if (f.isDirectory) walk(f, depth + 1)
-                else if (f.isFile && isImage(f.name ?: "")) found.add(f)
-            }
+        if (scanning) {
+            status.text = "Scan is already running. Please wait."
+            return
         }
-        walk(root, 0)
-        imageFiles = found
-        status.text = "Scan complete: ${found.size} image file(s) found."
-        details.text = if (found.isEmpty()) "No accessible image files were found. This scan does not inspect deleted/unallocated disk space." else
-            found.take(30).joinToString("\n") { "• ${it.name ?: "Image"}" } +
-            if (found.size > 30) "\n…and ${found.size - 30} more." else ""
+        scanning = true
+        imageFiles = emptyList()
+        status.text = "Scanning USB drive… Please wait."
+        details.text = "Reading folders and looking for image files. Large drives may take a while."
+        Thread {
+            val found = mutableListOf<DocumentFile>()
+            var foldersRead = 0
+            var errors = 0
+            fun walk(dir: DocumentFile, depth: Int) {
+                if (depth > 20) return
+                val children = try {
+                    dir.listFiles().also { foldersRead++ }
+                } catch (_: Exception) {
+                    errors++
+                    emptyArray()
+                }
+                for (f in children) {
+                    try {
+                        if (f.isDirectory) walk(f, depth + 1)
+                        else if (f.isFile && isImage(f.name ?: "")) found.add(f)
+                    } catch (_: Exception) {
+                        errors++
+                    }
+                }
+            }
+            try {
+                if (!root.exists() || !root.isDirectory) {
+                    throw Exception("The selected USB folder is no longer accessible. Select the USB drive again.")
+                }
+                walk(root, 0)
+                imageFiles = found
+                runOnUiThread {
+                    status.text = "Scan complete: ${found.size} image file(s) found."
+                    details.text = (if (found.isEmpty()) "No accessible image files were found. Check that you selected the USB drive's main folder. Deleted files and unallocated disk space are not scanned." else
+                        found.take(30).joinToString("\n") { "• ${it.name ?: "Image"}" } +
+                        if (found.size > 30) "\n…and ${found.size - 30} more." else "") +
+                        "\nFolders checked: $foldersRead. Folder errors: $errors."
+                    scanning = false
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    status.text = "Scan could not start."
+                    details.text = e.message ?: "USB access failed. Reconnect the drive and select its main folder again."
+                    scanning = false
+                }
+            }
+        }.start()
     }
 
     private fun isImage(name: String): Boolean {
