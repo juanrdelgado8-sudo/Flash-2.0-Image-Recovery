@@ -1,0 +1,264 @@
+package com.example.usbimagerecovery
+
+import android.content.ContentValues
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.provider.MediaStore
+import android.view.Gravity
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.ComponentActivity
+import androidx.documentfile.provider.DocumentFile
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+
+class MainActivity : ComponentActivity() {
+    private lateinit var status: TextView
+    private lateinit var details: TextView
+    private var usbRoot: DocumentFile? = null
+    private var imageFiles: List<DocumentFile> = emptyList()
+    @Volatile private var paused = false
+    @Volatile private var restoring = false
+    private val pauseLock = java.lang.Object()
+    private var restoreThread: Thread? = null
+    private lateinit var pauseButton: Button
+
+    private val chooseUsb = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (_: Exception) { }
+            usbRoot = DocumentFile.fromTreeUri(this, uri)
+            status.text = "USB folder selected. Ready to scan."
+            details.text = "The app will read the selected drive and save copies on the phone. It will not intentionally delete or modify source files."
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 36, 36, 36)
+        }
+        val heading = TextView(this).apply {
+            text = "Flash 2.0 Image Recovery"
+            textSize = 26f
+            gravity = Gravity.CENTER
+        }
+        status = TextView(this).apply { text = "Connect your USB flash drive using a USB-C OTG adapter, then select it."; textSize = 16f }
+        details = TextView(this).apply { textSize = 14f }
+        layout.addView(heading)
+        layout.addView(status)
+        layout.addView(details)
+        addButton(layout, "1. Select USB flash drive") { chooseUsb.launch(null) }
+        addButton(layout, "2. Scan for images (including accessible hidden folders)") { scan() }
+        addButton(layout, "3. Copy found images to Pictures/restored") { copyImages() }
+        pauseButton = Button(this).apply {
+            text = "Pause restoration"
+            isEnabled = false
+            setOnClickListener { togglePause() }
+        }
+        layout.addView(pauseButton)
+        addButton(layout, "4. Attempt repair of damaged images") { repairImages() }
+        addButton(layout, "Deleted-file recovery information") {
+            details.text = "This Android app can find files still present on the USB, including files in folders marked hidden when Android exposes them. It cannot safely read unallocated USB sectors through the standard Android file picker, so it cannot promise recovery of files already deleted from the file system. Stop using the USB and use a dedicated computer-based raw-disk recovery tool for that case. Do not format the drive."
+        }
+        setContentView(ScrollView(this).apply { addView(layout) })
+    }
+
+    private fun addButton(parent: LinearLayout, label: String, action: () -> Unit) {
+        parent.addView(Button(this).apply { text = label; setOnClickListener { action() } })
+    }
+
+    private fun scan() {
+        val root = usbRoot
+        if (root == null) {
+            status.text = "Select the USB drive first."
+            return
+        }
+        val found = mutableListOf<DocumentFile>()
+        fun walk(dir: DocumentFile, depth: Int) {
+            if (depth > 20) return
+            val children = try { dir.listFiles() } catch (_: Exception) { emptyArray() }
+            for (f in children) {
+                if (f.isDirectory) walk(f, depth + 1)
+                else if (f.isFile && isImage(f.name ?: "")) found.add(f)
+            }
+        }
+        walk(root, 0)
+        imageFiles = found
+        status.text = "Scan complete: ${found.size} image file(s) found."
+        details.text = if (found.isEmpty()) "No accessible image files were found. This scan does not inspect deleted/unallocated disk space." else
+            found.take(30).joinToString("\n") { "• ${it.name ?: "Image"}" } +
+            if (found.size > 30) "\n…and ${found.size - 30} more." else ""
+    }
+
+    private fun isImage(name: String): Boolean {
+        val n = name.lowercase(Locale.US)
+        return listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".tif", ".tiff").any { n.endsWith(it) }
+    }
+
+    private fun togglePause() {
+        if (!restoring) return
+        paused = !paused
+        pauseButton.text = if (paused) "Resume restoration" else "Pause restoration"
+        status.text = if (paused) "Restoration paused. Your completed files are safe." else "Restoration resumed."
+        synchronized(pauseLock) { pauseLock.notifyAll() }
+    }
+
+    private fun waitIfPaused() {
+        synchronized(pauseLock) {
+            while (paused) pauseLock.wait()
+        }
+    }
+
+    private fun copyImages() {
+        if (imageFiles.isEmpty()) {
+            status.text = "Scan the USB first; no images are queued."
+            return
+        }
+        if (restoring) {
+            status.text = "A restoration task is already running."
+            return
+        }
+        paused = false
+        restoring = true
+        pauseButton.isEnabled = true
+        pauseButton.text = "Pause restoration"
+        val files = imageFiles.toList()
+        restoreThread = Thread {
+            var saved = 0
+            var failed = 0
+            for ((index, file) in files.withIndex()) {
+                try {
+                    waitIfPaused()
+                    val name = safeName(file.name ?: "recovered_image.jpg")
+                    val mime = contentResolver.getType(file.uri) ?: mimeFromName(name)
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, uniqueName(name))
+                        put(MediaStore.Images.Media.MIME_TYPE, mime)
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/restored")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val dest = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: throw Exception("Could not create destination")
+                    try {
+                        contentResolver.openInputStream(file.uri).use { input ->
+                            contentResolver.openOutputStream(dest).use { output ->
+                                if (input == null || output == null) throw Exception("Could not open file")
+                                val buffer = ByteArray(64 * 1024)
+                                while (true) {
+                                    waitIfPaused()
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    output.write(buffer, 0, count)
+                                }
+                                output.flush()
+                            }
+                        }
+                        contentResolver.update(dest, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+                        saved++
+                    } catch (e: Exception) {
+                        contentResolver.delete(dest, null, null)
+                        throw e
+                    }
+                } catch (_: InterruptedException) {
+                    failed++
+                    break
+                } catch (_: Exception) { failed++ }
+                val currentSaved = saved
+                val currentFailed = failed
+                runOnUiThread {
+                    status.text = if (paused) "Paused" else "Restoring ${index + 1}/${files.size} — $currentSaved saved, $currentFailed failed."
+                }
+            }
+            synchronized(pauseLock) { paused = false; restoring = false }
+            runOnUiThread {
+                pauseButton.isEnabled = false
+                pauseButton.text = "Pause restoration"
+                status.text = "Copy finished: $saved saved; $failed failed."
+                details.text = "Destination: Pictures/restored\nOriginal USB files are left in place."
+            }
+        }.apply { start() }
+    }
+
+    private fun repairImages() {
+        if (imageFiles.isEmpty()) {
+            status.text = "Scan the USB first."
+            return
+        }
+        if (restoring) {
+            status.text = "A restoration task is already running."
+            return
+        }
+        paused = false
+        restoring = true
+        pauseButton.isEnabled = true
+        pauseButton.text = "Pause restoration"
+        val files = imageFiles.toList()
+        restoreThread = Thread {
+            var repaired = 0
+            var failed = 0
+            for ((index, file) in files.withIndex()) {
+                try {
+                    waitIfPaused()
+                    val input = contentResolver.openInputStream(file.uri) ?: throw Exception()
+                    val bitmap = input.use { BitmapFactory.decodeStream(it) } ?: throw Exception()
+                    val format = when ((file.name ?: "").substringAfterLast('.', "").lowercase(Locale.US)) {
+                        "png" -> android.graphics.Bitmap.CompressFormat.PNG
+                        "webp" -> android.graphics.Bitmap.CompressFormat.WEBP
+                        else -> android.graphics.Bitmap.CompressFormat.JPEG
+                    }
+                    val bytes = ByteArrayOutputStream()
+                    if (!bitmap.compress(format, 95, bytes)) throw Exception()
+                    waitIfPaused()
+                    saveBytes(bytes.toByteArray(), safeName(file.name ?: "repaired.jpg"), mimeFromName(file.name ?: "repaired.jpg"))
+                    bitmap.recycle()
+                    repaired++
+                } catch (_: InterruptedException) {
+                    failed++
+                    break
+                } catch (_: Exception) { failed++ }
+                val r = repaired
+                val f = failed
+                runOnUiThread { status.text = if (paused) "Repair paused" else "Repairing ${index + 1}/${files.size} — $r repaired, $f failed." }
+            }
+            synchronized(pauseLock) { paused = false; restoring = false }
+            runOnUiThread {
+                pauseButton.isEnabled = false
+                pauseButton.text = "Pause restoration"
+                status.text = "Repair attempt finished: $repaired re-encoded; $failed could not be decoded."
+                details.text = "Re-encoding may make some decodable images usable, but cannot reconstruct missing image data. Copies are saved in Pictures/restored."
+            }
+        }.apply { start() }
+    }
+
+    private fun saveBytes(bytes: ByteArray, name: String, mime: String) {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, uniqueName(name.substringBeforeLast('.') + "_repaired." + name.substringAfterLast('.', "jpg")))
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/restored")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri: Uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: throw Exception()
+        contentResolver.openOutputStream(uri).use { out ->
+            if (out == null) throw Exception()
+            out.write(bytes)
+        }
+        contentResolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+    }
+
+    private fun safeName(s: String) = s.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "recovered.jpg" }
+    private fun uniqueName(name: String) = "${System.currentTimeMillis()}_$name"
+    private fun mimeFromName(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.US)) {
+        "png" -> "image/png"; "webp" -> "image/webp"; "gif" -> "image/gif"; "bmp" -> "image/bmp"
+        "heic" -> "image/heic"; "heif" -> "image/heif"; "tif", "tiff" -> "image/tiff"; else -> "image/jpeg"
+    }
+}
